@@ -8,8 +8,8 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from global_flow_radar.analytics import HORIZONS, momentum_scores, returns_table, score_history, significant_changes
-from global_flow_radar.collectors import fetch_cftc_cot, fetch_coingecko_prices, fetch_fred_series, fetch_yahoo_prices
+from global_flow_radar.analytics import HORIZONS, market_dynamics_components, returns_table, score_history, significant_changes
+from global_flow_radar.collectors import fetch_cftc_cot, fetch_coingecko_prices, fetch_fred_series, fetch_yahoo_market_data
 from global_flow_radar.config import ASSETS, CRYPTO_IDS, FRED_SERIES, SECTORS
 
 st.set_page_config(page_title="Global Flow Radar", page_icon="🌐", layout="wide")
@@ -21,7 +21,7 @@ div[data-testid="stMetric"] {background:#f5f8ff;border:1px solid #e4eaf5;padding
 
 st.title("🌐 Global Flow Radar")
 st.caption("Tableau de bord swing trading · momentum relatif, prix observés, macroéconomie et positionnement déclaré")
-st.info("This product uses the FRED® API but is not endorsed or certified by the Federal Reserve Bank of St. Louis. · Ce produit utilise l’API FRED® sans être approuvé ni certifié par la Federal Reserve Bank of St. Louis.")
+st.info("Ce produit utilise l’API FRED® sans être approuvé ni certifié par la Federal Reserve Bank of St. Louis. · This product uses the FRED® API but is not endorsed or certified by the Federal Reserve Bank of St. Louis.")
 
 with st.sidebar:
     st.header("Réglages")
@@ -45,7 +45,7 @@ if refresh:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def load_yahoo(symbols: tuple[str, ...], selected_period: str):
-    return fetch_yahoo_prices(list(symbols), selected_period)
+    return fetch_yahoo_market_data(list(symbols), selected_period)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -65,7 +65,7 @@ def load_cot():
 
 symbols = tuple(dict.fromkeys([item["ticker"] for item in ASSETS.values()] + list(SECTORS.values())))
 with st.spinner("Récupération des sources configurées…"):
-    prices, yahoo_meta = load_yahoo(symbols, period)
+    prices, volumes, yahoo_meta = load_yahoo(symbols, period)
     crypto, crypto_meta = load_crypto(cg_key, CRYPTO_IDS)
     if fred_key and fred_consent:
         fred, fred_meta = load_fred(fred_key)
@@ -79,17 +79,29 @@ labels = {item["ticker"]: name for name, item in ASSETS.items()} | {ticker: name
 market = prices.rename(columns=labels).copy()
 if not crypto.empty:
     market = market.join(crypto, how="outer") if not market.empty else crypto.copy()
+volume_market = volumes.rename(columns=labels).reindex(market.index) if not volumes.empty else pd.DataFrame(index=market.index)
 returns = returns_table(market)
-scores = momentum_scores(market)
+score_parts = market_dynamics_components(market, volume_market, benchmark="Actions US")
+scores = score_parts["score_dynamique"]
 yahoo_last = prices.dropna(how="all").index[-1] if not prices.dropna(how="all").empty else None
+try:
+    yahoo_fetched = pd.to_datetime(yahoo_meta.get("fetched_at"), utc=True).tz_convert(datetime.now().astimezone().tzinfo).strftime("%d/%m %H:%M %Z")
+except (TypeError, ValueError):
+    yahoo_fetched = "Indisponible"
 
 k1, k2, k3, k4 = st.columns(4)
 k1.metric("Symboles Yahoo disponibles", f"{int(prices.loc[yahoo_last].notna().sum()) if yahoo_last is not None else 0} / {len(symbols)}")
 k2.metric("Dernière observation Yahoo", yahoo_last.strftime("%d/%m/%Y") if yahoo_last is not None else "Indisponible")
-k3.metric("Heure de collecte affichée", datetime.now(timezone.utc).astimezone().strftime("%d/%m %H:%M %Z"))
+k3.metric("Dernière collecte Yahoo", yahoo_fetched)
 k4.metric("Univers crypto", f"{int(crypto.notna().any().sum()) if not crypto.empty else 0} / {len(CRYPTO_IDS)}")
 
-with st.expander("Fraîcheur, couverture et erreurs de sources", expanded=False):
+st.markdown("**État des sources**")
+source_cols = st.columns(4)
+for col, meta in zip(source_cols, (yahoo_meta, crypto_meta, fred_meta, cot_meta)):
+    observed = meta.get("last_observation") or "aucune observation"
+    col.markdown(f"**{meta.get('source', 'Source')}**  \n{meta.get('status', 'inconnu')} · dernière observation : {observed}")
+
+with st.expander("Fraîcheur, couverture et erreurs détaillées", expanded=True):
     for meta in (yahoo_meta, crypto_meta, fred_meta, cot_meta):
         observed = meta.get("last_observation")
         threshold = {"Yahoo Finance via yfinance": 5, "CoinGecko Demo API": 3, "CFTC Public Reporting API (PRE/Socrata)": 14}.get(meta.get("source"), None)
@@ -111,8 +123,9 @@ else:
     with overview:
         st.subheader("Classement global")
         st.caption("Rendements de clôture à clôture sur 5, 20 et 60 séances observées. Un mouvement de prix n'identifie pas l'origine des acheteurs ou vendeurs.")
-        ranking = returns.T.join(scores).rename_axis("Actif / secteur").reset_index().sort_values("score_dynamique", ascending=False, na_position="last")
-        st.dataframe(ranking.style.format({"5 séances": "{:+.2f}%", "20 séances": "{:+.2f}%", "60 séances": "{:+.2f}%", "score_dynamique": "{:.0f}"}, na_rep="—"), width="stretch", hide_index=True,
+        ranking = returns.T.join(score_parts).rename_axis("Actif / secteur").reset_index().sort_values("score_dynamique", ascending=False, na_position="last")
+        st.caption("Score dynamique descriptif = 40 % force relative contre SPY + 35 % momentum multi-horizon + 25 % confirmation par les volumes. Chaque composante est un rang transversal 0–100; aucun score n'est une probabilité. Si une composante manque, le score composite reste indisponible. Les pondérations sont des paramètres initiaux, pas des coefficients validés comme optimaux.")
+        st.dataframe(ranking.style.format({"5 séances": "{:+.2f}%", "20 séances": "{:+.2f}%", "60 séances": "{:+.2f}%", "force_relative": "{:.0f}", "momentum": "{:.0f}", "confirmation_volume": "{:.0f}", "score_dynamique": "{:.0f}"}, na_rep="—"), width="stretch", hide_index=True,
                      column_config={"score_dynamique": st.column_config.ProgressColumn("Score dynamique · rang relatif", min_value=0, max_value=100, format="%d")})
         top = ranking.iloc[0]["Actif / secteur"] if not ranking.empty else "aucun"
         obs, interp, hypothesis = st.columns(3)
@@ -172,7 +185,7 @@ else:
             st.caption("La réponse API fournit la date du rapport, pas sa date de publication par ligne. Le COT est hebdomadaire et retardé. Les positions sont des contrats déclarés; elles ne mesurent pas des flux monétaires au comptant.")
     with history_tab:
         st.subheader("Évolution du score dynamique")
-        history = score_history(market)
+        history = score_history(market, volumes=volume_market, benchmark="Actions US")
         if history.empty:
             st.info("Historique insuffisant : au moins 62 observations sont requises pour démarrer la fenêtre 60 séances.")
         else:

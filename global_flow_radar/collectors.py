@@ -22,32 +22,52 @@ def _empty_meta(source: str, status: str, detail: str, frequency: str = "inconnu
             "last_observation": None, "coverage": "aucune observation", "detail": detail}
 
 
-def fetch_yahoo_prices(tickers: list[str], period: str = "2y") -> tuple[pd.DataFrame, dict[str, Any]]:
+def fetch_yahoo_market_data(
+    tickers: list[str], period: str = "2y"
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     source = "Yahoo Finance via yfinance"
     if not tickers:
-        return pd.DataFrame(), _empty_meta(source, "indisponible", "Aucun symbole demandé.", "quotidienne, jours de marché")
+        empty = pd.DataFrame()
+        return empty, empty, _empty_meta(source, "indisponible", "Aucun symbole demandé.", "quotidienne, jours de marché")
     try:
         raw = yf.download(tickers=tickers, period=period, interval="1d", auto_adjust=True,
                           progress=False, threads=False, group_by="column", timeout=20)
         if raw.empty:
-            return pd.DataFrame(), _empty_meta(source, "indisponible", "Réponse vide.", "quotidienne, jours de marché")
+            empty = pd.DataFrame()
+            return empty, empty, _empty_meta(source, "indisponible", "Réponse vide.", "quotidienne, jours de marché")
         if isinstance(raw.columns, pd.MultiIndex):
             fields = raw.columns.get_level_values(0)
             field = "Close" if "Close" in fields else None
             prices = raw[field].copy() if field else pd.DataFrame()
+            volume = raw["Volume"].copy() if "Volume" in fields else pd.DataFrame()
         else:
             field = "Close" if "Close" in raw.columns else None
             prices = raw[[field]].rename(columns={field: tickers[0]}) if field else pd.DataFrame()
+            volume = raw[["Volume"]].rename(columns={"Volume": tickers[0]}) if "Volume" in raw.columns else pd.DataFrame()
         if isinstance(prices, pd.Series):
             prices = prices.to_frame()
+        if isinstance(volume, pd.Series):
+            volume = volume.to_frame()
         prices.index = pd.to_datetime(prices.index).tz_localize(None)
         prices = prices.apply(pd.to_numeric, errors="coerce").dropna(how="all").sort_index()
+        if not volume.empty:
+            volume.index = pd.to_datetime(volume.index).tz_localize(None)
+            volume = volume.apply(pd.to_numeric, errors="coerce").dropna(how="all").sort_index()
         meta = source_meta(source, "quotidienne, jours de marché", prices,
                            detail="Cours ajustés. Accès yfinance non officiel; vérifier les conditions Yahoo Finance, notamment avant une diffusion publique ou commerciale.")
         meta["coverage"] = f"{int(prices.notna().any().sum())} symboles sur {len(tickers)} demandés"
-        return prices, meta
+        volume_count = int(volume.notna().any().sum()) if not volume.empty else 0
+        meta["volume_coverage"] = f"{volume_count} symboles sur {len(tickers)} demandés"
+        return prices, volume, meta
     except Exception as exc:
-        return pd.DataFrame(), _empty_meta(source, "erreur", f"{type(exc).__name__}: {exc}", "quotidienne, jours de marché")
+        empty = pd.DataFrame()
+        return empty, empty, _empty_meta(source, "erreur", f"{type(exc).__name__}: {exc}", "quotidienne, jours de marché")
+
+
+def fetch_yahoo_prices(tickers: list[str], period: str = "2y") -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Compatibility wrapper returning only adjusted close prices and metadata."""
+    prices, _, meta = fetch_yahoo_market_data(tickers, period)
+    return prices, meta
 
 
 def fetch_coingecko_prices(api_key: str | None, coin_ids: dict[str, str], days: int = 365) -> tuple[pd.DataFrame, dict[str, Any]]:

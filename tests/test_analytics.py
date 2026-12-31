@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from global_flow_radar.analytics import momentum_scores, returns_table, score_history, significant_changes, source_meta
+from global_flow_radar.analytics import market_dynamics_components, momentum_scores, returns_table, score_history, significant_changes, source_meta
 
 
 def test_returns_use_n_observed_rows_and_keep_missing_missing():
@@ -22,13 +22,44 @@ def test_momentum_scores_are_relative_ranks_not_probabilities():
     assert pd.isna(only_one["hausse"])
 
 
+def test_composite_score_uses_documented_components_and_requires_volume():
+    idx = pd.date_range("2025-01-01", periods=100)
+    prices = pd.DataFrame({
+        "SPY": np.linspace(100, 120, 100),
+        "A": np.linspace(100, 145, 100),
+        "B": np.linspace(100, 90, 100),
+    }, index=idx)
+    volumes = pd.DataFrame({
+        "SPY": np.repeat(1_000_000, 100),
+        "A": np.r_[np.repeat(1_000_000, 80), np.repeat(1_500_000, 20)],
+        "B": np.r_[np.repeat(1_000_000, 80), np.repeat(1_500_000, 20)],
+    }, index=idx)
+    parts = market_dynamics_components(prices, volumes, benchmark="SPY")
+    assert parts["score_dynamique"].notna().all()
+    assert parts.loc["A", "score_dynamique"] > parts.loc["B", "score_dynamique"]
+    assert parts["score_dynamique"].dropna().between(0, 100).all()
+    no_volumes = market_dynamics_components(prices, benchmark="SPY")
+    assert no_volumes["score_dynamique"].isna().all()
+
+
 def test_historical_scores_do_not_read_future_rows():
     idx = pd.date_range("2024-01-01", periods=130)
-    prices = pd.DataFrame({"A": np.linspace(80, 120, 130), "B": np.linspace(120, 85, 130)}, index=idx)
+    prices = pd.DataFrame({
+        "SPY": np.linspace(100, 118, 130),
+        "A": np.linspace(80, 120, 130),
+        "B": np.linspace(120, 85, 130),
+    }, index=idx)
+    volumes = pd.DataFrame({
+        "SPY": np.repeat(1_000_000, 130),
+        "A": np.linspace(500_000, 900_000, 130),
+        "B": np.linspace(900_000, 500_000, 130),
+    }, index=idx)
     altered = prices.copy()
     altered.iloc[100:, :] = altered.iloc[100:, :] * 10_000
-    original_history = score_history(prices, step=5)
-    changed_history = score_history(altered, step=5)
+    altered_volumes = volumes.copy()
+    altered_volumes.iloc[100:, :] = altered_volumes.iloc[100:, :] * 10_000
+    original_history = score_history(prices, step=5, volumes=volumes, benchmark="SPY")
+    changed_history = score_history(altered, step=5, volumes=altered_volumes, benchmark="SPY")
     earlier = original_history[original_history["date"] < idx[100]].reset_index(drop=True)
     changed_earlier = changed_history[changed_history["date"] < idx[100]].reset_index(drop=True)
     pd.testing.assert_frame_equal(earlier, changed_earlier)

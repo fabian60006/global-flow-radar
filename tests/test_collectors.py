@@ -1,6 +1,6 @@
 import requests
 
-from global_flow_radar.collectors import fetch_cftc_cot, fetch_coingecko_prices, fetch_fred_series
+from global_flow_radar.collectors import fetch_cftc_cot, fetch_coingecko_prices, fetch_fred_series, fetch_yahoo_market_data
 
 
 def test_missing_keys_are_explicit_and_make_no_request(monkeypatch):
@@ -41,3 +41,18 @@ def test_cftc_public_schema_and_net_positions(monkeypatch):
     assert meta["status"] == "ok"
     assert list(frame["managed_money_net_contracts"]) == [60, 75]
     assert frame.iloc[-1]["weekly_change_net_contracts"] == 15
+
+
+def test_yahoo_collector_returns_adjusted_prices_and_separate_volumes(monkeypatch):
+    import pandas as pd
+
+    index = pd.date_range("2026-01-01", periods=2)
+    columns = pd.MultiIndex.from_product([["Close", "Volume"], ["SPY", "QQQ"]])
+    raw = pd.DataFrame([[100, 200, 1_000, 2_000], [101, 202, 1_100, 2_100]], index=index, columns=columns)
+    monkeypatch.setattr("global_flow_radar.collectors.yf.download", lambda **kwargs: raw)
+    prices, volumes, meta = fetch_yahoo_market_data(["SPY", "QQQ"])
+    assert list(prices.columns) == ["SPY", "QQQ"]
+    assert list(volumes.columns) == ["SPY", "QQQ"]
+    assert prices.loc[index[-1], "QQQ"] == 202
+    assert volumes.loc[index[-1], "SPY"] == 1_100
+    assert meta["volume_coverage"] == "2 symboles sur 2 demandés"
